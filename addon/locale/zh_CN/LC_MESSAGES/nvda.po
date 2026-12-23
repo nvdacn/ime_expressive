@@ -139,6 +139,14 @@ msgstr "上/下翻页"
 msgid "Navigate candidate shortcut"
 msgstr "候选项导航按键"
 
+#. Translators: Use the vertical arrows to move one candidate at a time in a horizontal list.
+msgid "Use Up and Down to move between candidates in Sogou Pinyin (horizontal layout)"
+msgstr "搜狗拼音横排时，用上下方向键逐个选择候选词"
+
+#. Translators: When moving back from the first candidate, select the last item on the previous page.
+msgid "Select the last candidate when moving back a page in Sogou Pinyin (single row)"
+msgstr "搜狗拼音单行选词时，往回跨页定位到上一页最后一个候选词"
+
 #. Translators: The label for a checkbox in input composition settings
 #. to spell out English word candidates character by character.
 #: addon\globalPlugins\ime_expressive\settings.py:177

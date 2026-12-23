@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import unicodedata
 from collections.abc import Callable
+from time import monotonic
 from typing import Any
 
 import api
@@ -47,6 +48,9 @@ addonHandler.initTranslation()
 
 # Virtual key codes used in script_pressKey
 VK_ESCAPE = 27
+VK_LEFT = 37
+VK_UP = 38
+VK_DOWN = 40
 VK_1 = 49
 VK_9 = 57
 # LCID for Simplified Chinese (used to detect Chinese IME active)
@@ -61,6 +65,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 	"""
 
 	_MUTE_TRANSITION_TIMEOUT_MS = 150
+	_SOGOU_PAGE_TIMEOUT = 0.35
 
 	def __init__(self):
 		super().__init__()
@@ -72,6 +77,9 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			settings.getReportThreshold(),
 		)
 		self._state = ImeStateManager()
+		self._sogouFocus: NVDAObject | None = None
+		self._reportedProfileError = False
+		self._pendingPreviousPage: tuple[int | None, str, float] | None = None
 		self._uia = ModernImeHelper()
 		self._shouldMuteReturnTransition: bool = False
 		self._currentCompositionString: str = ""
@@ -166,6 +174,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		pass
 
 	def _onSettingsSaved(self) -> None:
+		self._resetSogou()
 		self._entryGestures = settings.buildGestureMap()
 
 	def _onDecideExecuteGesture(self, gesture: inputCore.InputGesture) -> bool:
@@ -265,6 +274,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			log.debug("IME_EXP: Suppressed TypeError in focusEntered (UIA element not ready)", exc_info=True)
 
 	def event_gainFocus(self, obj: NVDAObject, nextHandler: Callable[[], None]) -> None:
+		if self._sogouFocus is not None and obj is not self._sogouFocus:
+			self._resetSogou()
 		# Focus noise suppression is specific to the Win11 Microsoft Pinyin
 		# TextInputHost candidate window lifecycle.
 		if self._uia.isModernImeProcess(obj) and not self._state.isImeSessionFinished:
@@ -392,6 +403,90 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 				self._speakCharacter(msgs[0] if newOn else msgs[1], cancelFirst=False)
 				break
 
+	def _resetSogou(self) -> None:
+		self._sogouFocus = None
+		self._pendingPreviousPage = None
+
+	def _activeSogouProfile(self) -> bool:
+		# Import lazily so a TSF failure cannot disable the rest of the add-on.
+		try:
+			from . import sogouProfile
+
+			return sogouProfile.isActive()
+		except Exception:
+			if not self._reportedProfileError:
+				self._reportedProfileError = True
+				log.debugWarning("IME_EXP: Sogou profile lookup failed", exc_info=True)
+			return False
+
+	def _useSogouNavigation(self, inputMethod: str) -> bool:
+		if not (settings.useSogouArrows() or settings.useSogouPreviousPageEnd()):
+			return False
+		if self._state.isMicrosoftPinyin:
+			return False
+		if inputMethod:
+			# An explicit IME (including "ms") takes precedence over a cached layout.
+			method = inputMethod.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+			return method in ("sogoupy.ime", "sogoutsf.ime")
+		layout = (NVDAHelper.lastLayoutString or "").casefold().replace(" ", "")
+		if not layout or all(ch in "0123456789abcdef" for ch in layout.removeprefix("0x")):
+			# At startup a numeric keyboard layout can be shared by multiple IMEs.
+			# Only a positive TSF profile match can identify Sogou in that case.
+			return self._activeSogouProfile()
+		return "搜狗拼音" in layout or "sogoupinyin" in layout or "sogoupy" in layout
+
+	def _navigateSogou(self, key: int) -> bool:
+		"""Handle candidate gestures only in the edit control that reported the list."""
+		if (
+			self._sogouFocus is None
+			or self._sogouFocus is not api.getFocusObject()
+			or self._state.isImeSessionFinished
+			or not self._state.lastCandidatesString
+			or self._state.lastLayoutString != NVDAHelper.lastLayoutString
+		):
+			return False
+		self._pendingPreviousPage = None
+		if key in (VK_UP, VK_DOWN) and not settings.useSogouArrows():
+			return False
+		if key == VK_DOWN:
+			KeyboardInputGesture.fromName("rightArrow").send()
+		elif (
+			key in (VK_LEFT, VK_UP)
+			and settings.useSogouPreviousPageEnd()
+			and self._state.selectedCandidateIndex == 0
+		):
+			# PageUp leaves the composition caret alone at the beginning of page one.
+			# Wait for confirmation of a page change before sending End.
+			self._pendingPreviousPage = (self._lastInputToken, self._state.lastCandidatesString, monotonic())
+			KeyboardInputGesture.fromName("pageUp").send()
+		elif key == VK_UP:
+			KeyboardInputGesture.fromName("leftArrow").send()
+		else:
+			return False
+		return True
+
+	def _finishSogouPageChange(self, candidates: str, index: int) -> bool:
+		"""Skip speech only for the intermediate first item of a confirmed reverse page turn."""
+		focus = api.getFocusObject()
+		if self._sogouFocus is not focus:
+			self._pendingPreviousPage = None
+			self._sogouFocus = focus
+		if self._pendingPreviousPage is None:
+			return False
+		token, oldPage, started = self._pendingPreviousPage
+		if focus is None or token != self._lastInputToken or monotonic() - started > self._SOGOU_PAGE_TIMEOUT:
+			self._pendingPreviousPage = None
+			return False
+		if candidates == oldPage:
+			if index != 0:
+				self._pendingPreviousPage = None
+			return False
+		self._pendingPreviousPage = None
+		if index != 0 or "\n" not in candidates.rstrip("\n"):
+			return False
+		KeyboardInputGesture.fromName("end").send()
+		return True
+
 	def handleInputCandidateListUpdate(
 		self,
 		candidatesString: str,
@@ -401,6 +496,10 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		self._describer.descriptionMode = settings.getDescriptionMode()
 		self._describer.reportThreshold = settings.getReportThreshold()
 		if NVDAHelper.lastLayoutString != self._state.lastLayoutString:
+			if self._sogouFocus is not None:
+				# A new layout can report an identical page and index.
+				self._state.lastCandidatesString = ""
+			self._resetSogou()
 			self._state.lastLayoutString = NVDAHelper.lastLayoutString
 		self._refreshNonTrackedDedupBoundary()
 		update = self._state.processCandidateUpdate(
@@ -409,12 +508,23 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			self._currentCompositionString,
 			inputMethod,
 		)
+		# Even a duplicate or closing notification can invalidate the previous IME.
 		if update is None:
+			if self._sogouFocus is not None and (
+				not candidatesString
+				or selectionIndex < 0
+				or (inputMethod and not self._useSogouNavigation(inputMethod))
+			):
+				self._resetSogou()
 			return
 
 		candidate = update.candidate
 		pageChanged = candidatesString != self._lastAutoReportCandidatesString
 		self._lastAutoReportCandidatesString = candidatesString
+		if selectionIndex < 0 or not self._useSogouNavigation(inputMethod):
+			self._resetSogou()
+		elif self._finishSogouPageChange(candidatesString, selectionIndex):
+			return
 		if settings.isAutoReportAllCandidates() and update.isMultiCandidate and pageChanged:
 			self.bindGestures(self._entryGestures)
 			msg = self._describer.formatAllCandidates(candidatesString, selectionIndex)
@@ -532,6 +642,7 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	def _clearIme(self) -> None:
 		"""Reset all IME state, navigator object, and gesture bindings."""
+		self._resetSogou()
 		self._state.clear()
 		self._currentCompositionString = ""
 		self._lastAutoReportCandidatesString = ""
@@ -568,6 +679,8 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.CallAfter(winUser.keybd_event, keyCode, 0, 1, 0)
 			wx.CallAfter(winUser.keybd_event, keyCode, 0, 3, 0)
 			return
+		if keyCode in (VK_UP, VK_DOWN, VK_LEFT) and self._navigateSogou(keyCode):
+			return
 		if NVDAHelper.lastLanguageID == LCID_CHINESE_SIMPLIFIED:
 			gesture.send()
 		else:
@@ -576,10 +689,12 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 			wx.CallAfter(winUser.keybd_event, keyCode, 0, 3, 0)
 
 	def script_pressKeyUp(self, gesture: KeyboardInputGesture) -> None:
-		KeyboardInputGesture.fromName("uparrow").send()
+		if not self._navigateSogou(VK_UP):
+			KeyboardInputGesture.fromName("uparrow").send()
 
 	def script_pressKeyDown(self, gesture: KeyboardInputGesture) -> None:
-		KeyboardInputGesture.fromName("downarrow").send()
+		if not self._navigateSogou(VK_DOWN):
+			KeyboardInputGesture.fromName("downarrow").send()
 
 	def script_selectLeft(self, gesture: KeyboardInputGesture) -> None:
 		if self._state.selectedCandidate and len(self._state.selectedCandidate) > 1:
