@@ -32,6 +32,8 @@ confspec: dict[str, str] = {
 	"reportCandidateBeforeDescription": "integer(default=2)",
 	"selectedLeftOrRight": "integer(default=0)",
 	"navigateKeys": "integer(default=0)",
+	"sogouArrowNavigation": "boolean(default=False)",
+	"sogouPreviousPageEnd": "boolean(default=False)",
 	"spellEnglishCandidates": "boolean(default=False)",
 	"reportCompositionStringChanges": "boolean(default=True)",
 }
@@ -39,6 +41,14 @@ confspec: dict[str, str] = {
 
 def initConfig() -> None:
 	config.conf.spec[CONF_SECTION] = confspec
+
+
+def useSogouArrows() -> bool:
+	return config.conf[CONF_SECTION].get("sogouArrowNavigation", False)
+
+
+def useSogouPreviousPageEnd() -> bool:
+	return config.conf[CONF_SECTION].get("sogouPreviousPageEnd", False)
 
 
 def getDescriptionMode() -> DescriptionMode:
@@ -168,6 +178,26 @@ def _makeSettings(self, settingsSizer: wx.Sizer) -> None:
 		],
 	)
 	self.imeNavigateKeyChoice.SetSelection(config.conf[CONF_SECTION]["navigateKeys"])
+	self.imeSogouArrowNavigationCheckBox = helper.addItem(
+		wx.CheckBox(
+			self,
+			label=_(
+				# Translators: Use the vertical arrows to move one candidate at a time in a horizontal list.
+				"Use Up and Down to move between candidates in Sogou Pinyin (horizontal layout)",
+			),
+		),
+	)
+	self.imeSogouArrowNavigationCheckBox.SetValue(useSogouArrows())
+	self.imeSogouPreviousPageEndCheckBox = helper.addItem(
+		wx.CheckBox(
+			self,
+			label=_(
+				# Translators: When moving back from the first candidate, select the last item on the previous page.
+				"Select the last candidate when moving back a page in Sogou Pinyin (single row)",
+			),
+		),
+	)
+	self.imeSogouPreviousPageEndCheckBox.SetValue(useSogouPreviousPageEnd())
 	self.imeSpellEnglishCheckBox = helper.addItem(
 		wx.CheckBox(
 			self,
@@ -201,6 +231,8 @@ def _onSave(self) -> None:
 	)
 	config.conf[CONF_SECTION]["selectedLeftOrRight"] = self.imeSelectKeyChoice.GetSelection()
 	config.conf[CONF_SECTION]["navigateKeys"] = self.imeNavigateKeyChoice.GetSelection()
+	config.conf[CONF_SECTION]["sogouArrowNavigation"] = self.imeSogouArrowNavigationCheckBox.IsChecked()
+	config.conf[CONF_SECTION]["sogouPreviousPageEnd"] = self.imeSogouPreviousPageEndCheckBox.IsChecked()
 	config.conf[CONF_SECTION]["spellEnglishCandidates"] = self.imeSpellEnglishCheckBox.IsChecked()
 	config.conf[CONF_SECTION]["reportCompositionStringChanges"] = (
 		self.imeReportCompChangesCheckBox.IsChecked()
